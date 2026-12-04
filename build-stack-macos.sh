@@ -12,8 +12,11 @@
 #
 # Each checkout must already be on that branch. A clean tree that is strictly
 # behind origin is fast-forwarded. A diverged or dirty tracked tree stops
-# the build. csound-wasm's own build then resets its csound submodule to
-# origin/develop and its csound-ac submodule to origin/master.
+# the build. Submodules under dependencies/ are then checked out at upstream
+# master, including nested dependency submodules. dependencies/csound stays
+# on origin/develop, which is Csound 7 for this stack. A dependency submodule
+# with no master branch is checked out at the upstream default branch.
+# Other submodules stay at the commit recorded by their parent.
 #
 # Step 1 installs Csound 7 into /Library/Frameworks and /usr/local/bin,
 # the same places as a downloaded macOS installer.
@@ -93,6 +96,45 @@ require_head() {
     git -C "$repo" log -1 --oneline
 }
 
+# Check out each direct dependency submodule at upstream master, then do the
+# same inside it. Non-dependency submodules are left alone.
+update_dependency_submodules() {
+    local repo="$1"
+    local key path dest ref
+
+    [[ -f "${repo}/.gitmodules" ]] || return 0
+
+    while read -r key path; do
+        [[ "$path" == dependencies || "$path" == dependencies/* ]] || continue
+        dest="${repo}/${path}"
+        echo "Updating dependency submodule: ${dest}"
+        git -C "$repo" submodule update --init -- "$path"
+        git -C "$dest" fetch --prune origin
+
+        if [[ -n "$(git -C "$dest" status --porcelain --untracked-files=no)" ]]; then
+            echo "ERROR: ${dest} has tracked changes, so it was not updated." >&2
+            exit 1
+        fi
+
+        if [[ "$path" == "dependencies/csound" ]]; then
+            ref="origin/develop"
+        elif git -C "$dest" rev-parse --verify --quiet refs/remotes/origin/master >/dev/null; then
+            ref="origin/master"
+        elif git -C "$dest" symbolic-ref --quiet refs/remotes/origin/HEAD >/dev/null; then
+            ref="$(git -C "$dest" symbolic-ref --short refs/remotes/origin/HEAD)"
+            echo "NOTE: ${dest} has no origin/master; using ${ref}."
+        else
+            echo "ERROR: ${dest} has no origin/master." >&2
+            exit 1
+        fi
+
+        git -C "$dest" checkout -B "${ref#origin/}" "$ref"
+        git -C "$dest" reset --hard "$ref"
+        git -C "$dest" log -1 --oneline
+        update_dependency_submodules "$dest"
+    done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$')
+}
+
 verify_csound7_installed() {
     local framework="/Library/Frameworks/CsoundLib64.framework/Versions/7.0/CsoundLib64"
     if [[ ! -x "$framework" ]]; then
@@ -150,6 +192,19 @@ require_head "${HOME}/csound-vst3" main
 require_head "${HOME}/csound-nwjs" main
 require_head "${HOME}/csound-wasm" main
 require_head "${HOME}/cloud-5" main
+
+for repo in \
+    "${HOME}/csound" \
+    "${root}" \
+    "${HOME}/csound-cxx-opcodes" \
+    "${HOME}/csound-vst3-opcodes" \
+    "${HOME}/csound-vst3" \
+    "${HOME}/csound-nwjs" \
+    "${HOME}/csound-wasm" \
+    "${HOME}/cloud-5"
+do
+    update_dependency_submodules "$repo"
+done
 
 signing_env="${HOME}/csound-release-signing.env"
 if [[ -z "${APPLE_CODESIGN_IDENTITY:-}" && -f "${signing_env}" ]]; then
