@@ -10,13 +10,17 @@
 #   7. csound-wasm            Csound and CsoundAC for WebAssembly, branch main
 #   8. cloud-5                site, from the csound-wasm dist, branch main
 #
-# Each checkout must already be on that branch. A clean tree that is strictly
-# behind origin is fast-forwarded. A diverged or dirty tracked tree stops
-# the build. Submodules under dependencies/ are then checked out at upstream
-# master, including nested dependency submodules. dependencies/csound stays
-# on origin/develop, which is Csound 7 for this stack. A dependency submodule
-# with no master branch is checked out at the upstream default branch.
-# Other submodules stay at the commit recorded by their parent.
+# Each checkout must already be on that branch. Before that check, every
+# submodule under dependencies/ is checked out at the commit its parent
+# records, and the same is done inside those submodules. A dependency
+# submodule with local edits to tracked files stops the build. A checkout
+# that merely sits on another commit is moved back. A clean tree that is
+# strictly behind origin is then fast-forwarded. A diverged or otherwise
+# dirty tracked tree stops the build. Dependency submodules are then checked
+# out at upstream master, again including nested ones. dependencies/csound
+# stays on origin/develop, which is Csound 7 for this stack. A dependency
+# submodule with no master branch is checked out at the upstream default
+# branch. Other submodules stay at the commit recorded by their parent.
 #
 # Step 1 installs Csound 7 into /Library/Frameworks and /usr/local/bin,
 # the same places as a downloaded macOS installer.
@@ -56,12 +60,50 @@ require_writable() {
     fi
 }
 
+# Tracked changes to files in this checkout. Submodule commit drift is ignored;
+# the caller repairs dependency submodules before deciding the tree is dirty.
+tracked_file_changes() {
+    local repo="$1"
+    [[ -e "${repo}/.git" ]] || return 1
+    [[ -n "$(git -C "$repo" status --porcelain --untracked-files=no --ignore-submodules=all)" ]]
+}
+
+# Check out each dependency submodule at the commit its parent records, then
+# do the same for dependency submodules inside it.
+align_dependency_submodules() {
+    local repo="$1"
+    local key path dest current recorded
+
+    [[ -f "${repo}/.gitmodules" ]] || return 0
+
+    while read -r key path; do
+        [[ "$path" == dependencies || "$path" == dependencies/* ]] || continue
+        dest="${repo}/${path}"
+        if tracked_file_changes "$dest"; then
+            echo "ERROR: ${dest} has tracked file changes, so it was left as it is." >&2
+            exit 1
+        fi
+        recorded="$(git -C "$repo" rev-parse "HEAD:${path}" 2>/dev/null || true)"
+        current=""
+        if [[ -e "${dest}/.git" ]]; then
+            current="$(git -C "$dest" rev-parse HEAD)"
+        fi
+        if [[ -z "$current" || "$current" != "$recorded" ]]; then
+            echo "Checking out the recorded commit of ${dest}"
+        fi
+        git -C "$repo" submodule update --init -- "$path"
+        align_dependency_submodules "$dest"
+    done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$')
+}
+
 # Fetch origin and require HEAD to be the tip of the expected branch.
 # Fast-forward a clean checkout that is strictly behind. Do not reset.
 require_head() {
     local repo="$1"
     local branch="$2"
     local current head upstream
+
+    align_dependency_submodules "$repo"
 
     echo "Checking Git head: ${repo} (${branch})"
     git -C "$repo" fetch --prune origin
@@ -109,10 +151,11 @@ update_dependency_submodules() {
         dest="${repo}/${path}"
         echo "Updating dependency submodule: ${dest}"
         git -C "$repo" submodule update --init -- "$path"
+        align_dependency_submodules "$dest"
         git -C "$dest" fetch --prune origin
 
-        if [[ -n "$(git -C "$dest" status --porcelain --untracked-files=no)" ]]; then
-            echo "ERROR: ${dest} has tracked changes, so it was not updated." >&2
+        if tracked_file_changes "$dest"; then
+            echo "ERROR: ${dest} has tracked file changes, so it was not updated." >&2
             exit 1
         fi
 
