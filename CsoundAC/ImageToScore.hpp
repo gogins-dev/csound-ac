@@ -29,7 +29,12 @@
 #include "Silence.hpp"
 // To avoid dependency on X11 libraries.
 #define cimg_display 0
+// termios.h (pulled in by the Python headers) defines B0 as 0.
+// CImg uses B0 as an identifier.
+#pragma push_macro("B0")
+#undef B0
 #include <CImg.h>
+#pragma pop_macro("B0")
 #endif
 
 namespace csound
